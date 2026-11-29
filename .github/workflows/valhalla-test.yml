@@ -1,0 +1,140 @@
+# MICHI-SHIRUBE：Valhalla（道の線の計算）の「道のデータ」を GitHub Actions で作れるか試す
+# 手で動かすだけ（Actions → valhalla-test → Run workflow）。Supabase やサーバーには何もしない
+# 分かること：かかった時間・使ったメモリの最大・ディスク・出来たデータの大きさ・答える時のメモリ・試しのルート
+# 地図データ：OpenStreetMap（© OpenStreetMap contributors、ODbL）を Geofabrik から取得
+name: valhalla-test
+
+on:
+  workflow_dispatch:
+    inputs:
+      region:
+        description: 'Geofabrik の地域（例 asia/japan）'
+        required: false
+        default: 'asia/japan'
+      threads:
+        description: '同時に動かす数（1〜4。メモリが足りなければ減らす）'
+        required: false
+        default: '4'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/.ghcup || true
+          sudo docker image prune -af > /dev/null || true
+          df -h /
+
+      - name: Get Valhalla image
+        run: |
+          for img in ghcr.io/valhalla/valhalla:latest ghcr.io/gis-ops/docker-valhalla/valhalla:latest; do
+            if docker pull "$img"; then echo "IMG=$img" >> "$GITHUB_ENV"; echo "使う image: $img"; exit 0; fi
+          done
+          echo "Valhalla の image が取れない"; exit 1
+
+      - name: Download OpenStreetMap data
+        run: |
+          mkdir -p data/valhalla_tiles
+          chmod -R 777 data
+          name=$(basename "${{ github.event.inputs.region || 'asia/japan' }}")
+          curl -fL --retry 3 -o data/map.osm.pbf "https://download.geofabrik.de/${{ github.event.inputs.region || 'asia/japan' }}-latest.osm.pbf"
+          ls -la data/map.osm.pbf
+          echo "PBF_MB=$(( $(stat -c %s data/map.osm.pbf) / 1048576 ))" >> "$GITHUB_ENV"
+          df -h /
+
+      - name: Build tiles (measure memory)
+        run: |
+          set -euo pipefail
+          T="${{ github.event.inputs.threads || '4' }}"
+          # メモリの最大を5秒ごとに記録
+          ( while true; do docker stats --no-stream --format '{{.Name}} {{.MemUsage}}' 2>/dev/null >> mem.log; sleep 5; done ) &
+          echo $! > sampler.pid
+          # 設定ファイルを作って、同時に動かす数を入れる
+          docker run --rm --user root -v "$PWD/data:/data" "$IMG" bash -c \
+            "valhalla_build_config --mjolnir-tile-dir /data/valhalla_tiles --mjolnir-tile-extract /data/valhalla_tiles.tar --mjolnir-timezone /data/valhalla_tiles/timezones.sqlite --mjolnir-admin /data/valhalla_tiles/admins.sqlite > /data/valhalla.json"
+          sudo python3 -c "import json; p='data/valhalla.json'; c=json.load(open(p)); c['mjolnir']['concurrency']=int('$T'); json.dump(c, open(p,'w'), indent=1)"
+          sudo chmod -R 777 data
+          start=$(date +%s)
+          docker run --name vbuild --user root -v "$PWD/data:/data" -w /data "$IMG" bash -c '
+            set -e
+            echo "== timezones $(date +%T)"; valhalla_build_timezones > /data/valhalla_tiles/timezones.sqlite || { echo "timezones: 作れない（無しで続ける）"; rm -f /data/valhalla_tiles/timezones.sqlite; }
+            echo "== admins $(date +%T)";    valhalla_build_admins --config /data/valhalla.json /data/map.osm.pbf
+            echo "== tiles $(date +%T)";     valhalla_build_tiles -c /data/valhalla.json /data/map.osm.pbf
+            echo "== extract $(date +%T)";   valhalla_build_extract -c /data/valhalla.json -v
+            echo "== done $(date +%T)"
+          '
+          end=$(date +%s)
+          kill "$(cat sampler.pid)" || true
+          echo "BUILD_MIN=$(( (end - start) / 60 ))" >> "$GITHUB_ENV"
+          docker rm vbuild > /dev/null
+          du -sh data/valhalla_tiles data/valhalla_tiles.tar || true
+          df -h /
+
+      - name: Serve and test routes (measure memory)
+        run: |
+          set -uo pipefail
+          docker run -d --name vserve --user root -p 8002:8002 -v "$PWD/data:/data" "$IMG" valhalla_service /data/valhalla.json 1
+          for i in $(seq 1 60); do curl -fs localhost:8002/status > /dev/null && break; sleep 2; done
+          docker stats --no-stream --format 'idle {{.MemUsage}}' vserve | tee serve_mem.log
+          route() {  # 名前 出発lat 出発lon 到着lat 到着lon costing
+            local s e
+            s=$(date +%s%N)
+            curl -fs localhost:8002/route -H 'Content-Type: application/json' -d "{\"locations\":[{\"lat\":$2,\"lon\":$3},{\"lat\":$4,\"lon\":$5}],\"costing\":\"$6\",\"language\":\"ja-JP\",\"directions_options\":{\"units\":\"kilometers\"}}" > r.json
+            e=$(date +%s%N)
+            python3 -c "import json,sys; t=json.load(open('r.json'))['trip']['summary']; print(f'$1（$6）: {t[\"length\"]:.1f}km {t[\"time\"]/60:.0f}分 計算{($e-$s)//1000000}ms')" || echo "$1（$6）: 失敗 $(head -c 300 r.json)"
+          }
+          {
+            route 高崎駅→東京駅 36.3227 139.0128 35.6812 139.7671 auto
+            route 高崎駅→東京駅 36.3227 139.0128 35.6812 139.7671 truck
+            route 札幌駅→鹿児島中央駅 43.0687 141.3508 31.5839 130.5414 auto
+            route 新宿駅→渋谷駅 35.6896 139.7006 35.6580 139.7016 pedestrian
+            route 京都駅→大阪駅 34.9858 135.7588 34.7025 135.4959 bicycle
+          } | tee routes.log
+          docker stats --no-stream --format 'after {{.MemUsage}}' vserve | tee -a serve_mem.log
+          docker rm -f vserve > /dev/null
+
+      - name: Report
+        if: always()
+        run: |
+          python3 - <<'PY' > report.txt
+          import os, re, subprocess
+          def mb(s):
+              m = re.match(r'([\d.]+)\s*([KMG]i?B)', s.strip())
+              if not m: return 0
+              v, u = float(m.group(1)), m.group(2)[0]
+              return v / 1024 if u == 'K' else v * 1024 if u == 'G' else v
+          peak = 0
+          if os.path.exists('mem.log'):
+              for line in open('mem.log'):
+                  p = line.split()
+                  if len(p) >= 2 and p[0] == 'vbuild': peak = max(peak, mb(p[1]))
+          du = lambda p: subprocess.run(['du', '-sm', p], capture_output=True, text=True).stdout.split('\t')[0] if os.path.exists(p) else '-'
+          print('Valhalla のテスト（GitHub Actions）')
+          print('地域:', os.environ.get('REGION', ''), '／ 地図データ（pbf）:', os.environ.get('PBF_MB', '-'), 'MB')
+          print('作る時間:', os.environ.get('BUILD_MIN', '-'), '分')
+          print(f'作る時のメモリの最大: {peak/1024:.1f} GB')
+          print('道のデータ（タイル）:', du('data/valhalla_tiles'), 'MB ／ 1つにまとめたもの（tar）:', du('data/valhalla_tiles.tar'), 'MB')
+          print('答える時のメモリ:')
+          if os.path.exists('serve_mem.log'): print(open('serve_mem.log').read().strip())
+          print('試しのルート:')
+          if os.path.exists('routes.log'): print(open('routes.log').read().strip())
+          PY
+          cat report.txt
+          { echo '```'; cat report.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          df -h /
+        env:
+          REGION: ${{ github.event.inputs.region || 'asia/japan' }}
+
+      - name: Save report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: valhalla-report
+          path: |
+            report.txt
+            mem.log
+            routes.log
+          if-no-files-found: ignore
