@@ -1,6 +1,6 @@
 # MICHI-SHIRUBE：Valhalla（道の線の計算）の「道のデータ」を GitHub Actions で作るテスト
 # 手で動かすだけ（Actions → valhalla-test → Run workflow）。Supabase やサーバーには何もしない
-# まとまりごとに同時に作る：east-asia（日本・韓国・台湾）／ southeast-asia（タイ・ベトナム・ラオス・カンボジア・マレーシア・シンガポール・ブルネイ・フィリピン）
+# まとまりごとに同時に作る：east-asia（日本・韓国・台湾）／ southeast-asia（タイ・ベトナム・ラオス・カンボジア・マレーシア・シンガポール・ブルネイ・フィリピン・インドネシア・東ティモール・ミャンマー）
 # 同じまとまりの国は1つに合わせて作る（国境をまたぐルートが引ける）
 # 分かること：かかった時間・使ったメモリの最大・ディスク・出来たデータの大きさ・答える時のメモリ・試しのルート
 # 地図データ：OpenStreetMap（© OpenStreetMap contributors、ODbL）を Geofabrik から取得
@@ -32,7 +32,7 @@ jobs:
               博多駅→釜山駅（フェリー）|33.5902|130.4207|35.1151|129.0422|auto
               新宿駅→渋谷駅|35.6896|139.7006|35.6580|139.7016|pedestrian
           - group: southeast-asia
-            regions: 'asia/thailand asia/vietnam asia/laos asia/cambodia asia/malaysia-singapore-brunei asia/philippines'
+            regions: 'asia/thailand asia/vietnam asia/laos asia/cambodia asia/malaysia-singapore-brunei asia/philippines asia/indonesia asia/myanmar'
             routes: |
               バンコク→ハノイ（ラオス経由）|13.7373|100.5170|21.0245|105.8412|auto
               バンコク→ホーチミン（カンボジア経由）|13.7373|100.5170|10.7725|106.6980|auto
@@ -41,6 +41,10 @@ jobs:
               マニラ→バギオ|14.5896|120.9747|16.4023|120.5960|auto
               ビエンチャン→ハノイ|17.9757|102.6331|21.0245|105.8412|motorcycle
               ハノイ旧市街 歩き|21.0285|105.8542|21.0245|105.8412|pedestrian
+              ジャカルタ→バンドン|-6.1754|106.8272|-6.9175|107.6191|auto
+              デンパサール→ウブド|-8.6705|115.2126|-8.5069|115.2625|motorcycle
+              クチン（マレーシア）→ポンティアナック（インドネシア）|1.5535|110.3593|-0.0263|109.3425|auto
+              チェンマイ→ヤンゴン（ミャンマー）|18.7883|98.9853|16.7800|96.1561|auto
     name: build (${{ matrix.group }})
     steps:
       - name: Free disk space
