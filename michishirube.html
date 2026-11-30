@@ -4298,10 +4298,39 @@ function segDefaultStyleKey(mode){
 // 道に沿わせる移動手段だけ経路を取りに行く（電車と飛行機は点線でまっすぐ）
 const SEG_PROFILE = { car:'routed-car', truck:'routed-car', foot:'routed-foot', bike:'routed-bike' };
 // ===== 道の線のサーバー =====
-// 今は FOSSGIS の Valhalla（無料・商用不可・1秒1回まで）。自前のサーバーができたら VALHALLA_URL を変えるだけ
-// Valhalla に聞けない時は、今までの OSRM（routing.openstreetmap.de）で引く（トラック・避ける設定は使えない）
+// v190：まず自前のサーバー（route.thkilroy.com）。区間の点が全部「道のデータがあるまとまり」の中にある時だけ聞く
+//   east-asia：日本・韓国・台湾 ／ southeast-asia：タイ・ベトナム・ラオス・カンボジア・マレーシア・シンガポール・ブルネイ・フィリピン・インドネシア・ミャンマー
+// 自前で引けない時（まとまりの外・サーバーが止まっている・道が遠すぎる）は FOSSGIS の Valhalla（無料・商用不可・1秒1回まで）
+// それも駄目な時は、今までの OSRM（routing.openstreetmap.de）で引く（トラック・避ける設定は使えない）
 const ROUTE_ENGINE = 'valhalla';
 const VALHALLA_URL = 'https://valhalla1.openstreetmap.de';
+const OWN_ROUTE_URL = 'https://route.thkilroy.com';
+// まとまりごとの四角い範囲 [南の緯度, 西の経度, 北の緯度, 東の経度]。上から順に見る（台湾は東南アジアの四角にも入るので east-asia を先に）
+const OWN_ROUTE_GROUPS = [
+  { name: 'east-asia', boxes: [
+    [20.0, 122.5, 46.0, 154.0],   // 日本
+    [33.0, 124.5, 38.7, 131.0],   // 韓国
+    [21.8, 119.2, 25.4, 122.2] ] },  // 台湾
+  { name: 'southeast-asia', boxes: [
+    [-11.2, 92.0, 28.6, 141.1] ] }   // 東南アジアの9か国
+];
+// 自前のサーバーが道に寄せた位置が、置いた点からこれより遠ければ「道のデータの外」とみなして FOSSGIS に聞き直す
+// （例：中国側に置いた点が、国境の向こうのベトナムの道に吸い寄せられるのを防ぐ）
+const OWN_ROUTE_SNAP_MAX_M = 3000;
+const OWN_ROUTE_TIMEOUT_MS = 15000;
+function ownRouteGroup(pts){
+  const inBox = (p, b) => p.lat >= b[0] && p.lat <= b[2] && p.lng >= b[1] && p.lng <= b[3];
+  for(const g of OWN_ROUTE_GROUPS){
+    if(pts.every(p => g.boxes.some(b => inBox(p, b)))) return g.name;
+  }
+  return null;
+}
+function distM(lat1, lng1, lat2, lng2){
+  const R = 6371000, r = Math.PI / 180;
+  const dLa = (lat2 - lat1) * r, dLo = (lng2 - lng1) * r;
+  const h = Math.sin(dLa / 2) ** 2 + Math.cos(lat1 * r) * Math.cos(lat2 * r) * Math.sin(dLo / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+}
 const VALHALLA_COSTING = { car:'auto', truck:'truck', foot:'pedestrian', bike:'bicycle' };
 // ルートの引き方の設定（ユーザー設定。アカウントにも保存）
 // 有料道路を避ける・高速道路を避ける、トラックの大きさ（メートル・トン）。最初の値は Valhalla のトラックの標準
@@ -4405,15 +4434,25 @@ async function fetchSegmentGeometry(a, b, mode){
   const key = `${mode}|${a.lat.toFixed(5)},${a.lng.toFixed(5)}|${b.lat.toFixed(5)},${b.lng.toFixed(5)}${optKey}${viaKey}`;
   if(routeGeoCache[key]) return routeGeoCache[key];
   if(ROUTE_ENGINE === 'valhalla' && VALHALLA_COSTING[mode]){
+    // 1. 自前のサーバー（道のデータがあるまとまりの中だけ）
+    const grp = ownRouteGroup([a, b].concat(vias.map(v => ({ lat: +v[0], lng: +v[1] }))));
+    if(grp){
+      try{
+        const out = await fetchValhallaSegment(a, b, mode, ro, vias, `${OWN_ROUTE_URL}/${grp}`, true);
+        routeGeoCache[key] = out;
+        return out;
+      }catch(e){ console.warn('自前のサーバーで引けなかったので FOSSGIS で引きます', grp, e); }
+    }
+    // 2. FOSSGIS の Valhalla
     try{
-      const out = await fetchValhallaSegment(a, b, mode, ro, vias);
+      const out = await fetchValhallaSegment(a, b, mode, ro, vias, VALHALLA_URL, false);
       routeGeoCache[key] = out;
       return out;
     }catch(e){ console.warn('Valhalla で引けなかったので OSRM で引きます', e); }
   }
   return fetchOsrmSegment(a, b, mode, key, vias);
 }
-async function fetchValhallaSegment(a, b, mode, ro, vias){
+async function fetchValhallaSegment(a, b, mode, ro, vias, base, own){
   const costing = VALHALLA_COSTING[mode];
   const co = {};
   if(costing === 'auto' || costing === 'truck'){
@@ -4425,11 +4464,29 @@ async function fetchValhallaSegment(a, b, mode, ro, vias){
   const locs = [{ lat: a.lat, lon: a.lng }].concat((vias || []).map(v => ({ lat: +v[0], lon: +v[1], type: 'through' })), [{ lat: b.lat, lon: b.lng }]);
   const req = { locations: locs, costing,
     costing_options: { [costing]: co }, format: 'osrm', shape_format: 'geojson', units: 'kilometers' };
-  await routeSlot();
-  const res = await fetch(`${VALHALLA_URL}/route?json=${encodeURIComponent(JSON.stringify(req))}`);
+  let res;
+  if(own){
+    // 自前のサーバーは「1秒1回」の決まりが無いので待たない。答えが遅すぎる時は諦めて FOSSGIS へ
+    const ac = new AbortController();
+    const tm = setTimeout(() => ac.abort(), OWN_ROUTE_TIMEOUT_MS);
+    try{ res = await fetch(`${base}/route?json=${encodeURIComponent(JSON.stringify(req))}`, { signal: ac.signal }); }
+    finally{ clearTimeout(tm); }
+  }else{
+    await routeSlot();
+    res = await fetch(`${base}/route?json=${encodeURIComponent(JSON.stringify(req))}`);
+  }
   if(!res.ok) throw new Error('valhalla ' + res.status);
   const data = await res.json();
   if(!data || !data.routes || !data.routes.length) throw new Error('no route');
+  if(own && Array.isArray(data.waypoints)){
+    // 道に寄せた位置が置いた点から遠すぎる＝道のデータの外（隣の国に吸い寄せられた）とみなす
+    // （通り道の点が返ってくるかどうかに関係なく、一番近い「置いた点」との距離で見る）
+    data.waypoints.forEach((w, i) => {
+      const loc = w && w.location; if(!loc) return;
+      const d = Math.min.apply(null, locs.map(q => distM(q.lat, q.lon, loc[1], loc[0])));
+      if(d > OWN_ROUTE_SNAP_MAX_M) throw new Error('snap too far ' + i + ' ' + Math.round(d) + 'm');
+    });
+  }
   const r = data.routes[0];
   let coords = null;
   if(r.geometry && r.geometry.coordinates) coords = r.geometry.coordinates;
