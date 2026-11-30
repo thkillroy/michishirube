@@ -1,0 +1,173 @@
+# MICHISHIRUBE：Valhalla（道の線の計算）の「道のデータ」を作って、自分のサーバー（XServer VPS クラウド kilroy）へ送る
+# 手で動かす（Actions → valhalla-deploy → Run workflow）。まとまりを選べる：all ／ east-asia ／ southeast-asia
+#   east-asia      ：日本・韓国・台湾
+#   southeast-asia ：タイ・ベトナム・ラオス・カンボジア・マレーシア・シンガポール・ブルネイ・フィリピン・インドネシア・東ティモール・ミャンマー
+# 流れ：地図データを取る → 道のデータを作る → 試しのルートを全部引く（1つでも失敗したら送らない）
+#       → サーバーの incoming へ送る → サーバーの swap.sh が1まとまりずつ入れ替える（答えなければ元に戻す）
+# 必要な Secrets：VPS_HOST ／ VPS_USER ／ VPS_SSH_KEY ／ VPS_KNOWN_HOSTS
+# 地図データ：OpenStreetMap（© OpenStreetMap contributors、ODbL）を Geofabrik から取得
+name: valhalla-deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      group:
+        description: '作って送るまとまり'
+        type: choice
+        options: [all, east-asia, southeast-asia]
+        default: all
+      threads:
+        description: '同時に動かす数（1〜4）'
+        required: false
+        default: '4'
+
+# 2つ同時に動かさない（サーバーの入れ替えがぶつからないように）
+concurrency:
+  group: valhalla-deploy
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(inputs.group == 'all' && '["east-asia","southeast-asia"]' || format('["{0}"]', inputs.group)) }}
+    name: build (${{ matrix.group }})
+    steps:
+      - name: Set group
+        run: |
+          set -euo pipefail
+          case "${{ matrix.group }}" in
+            east-asia)
+              echo "REGIONS=asia/japan asia/south-korea asia/taiwan" >> "$GITHUB_ENV"
+              cat > routes.txt <<'R'
+          高崎駅→東京駅|36.3227|139.0128|35.6812|139.7671|auto
+          高崎駅→東京駅|36.3227|139.0128|35.6812|139.7671|truck
+          ソウル駅→釜山駅|37.5547|126.9707|35.1151|129.0422|auto
+          台北駅→高雄駅|25.0478|121.5170|22.6394|120.3024|auto
+          博多駅→釜山駅（フェリー）|33.5902|130.4207|35.1151|129.0422|auto
+          新宿駅→渋谷駅|35.6896|139.7006|35.6580|139.7016|pedestrian
+          R
+              ;;
+            southeast-asia)
+              echo "REGIONS=asia/thailand asia/vietnam asia/laos asia/cambodia asia/malaysia-singapore-brunei asia/philippines asia/indonesia asia/myanmar" >> "$GITHUB_ENV"
+              cat > routes.txt <<'R'
+          バンコク→ハノイ（ラオス経由）|13.7373|100.5170|21.0245|105.8412|auto
+          バンコク→ホーチミン（カンボジア経由）|13.7373|100.5170|10.7725|106.6980|auto
+          バンコク→クアラルンプール|13.7373|100.5170|3.1340|101.6862|auto
+          クアラルンプール→シンガポール|3.1340|101.6862|1.2840|103.8514|auto
+          マニラ→バギオ|14.5896|120.9747|16.4023|120.5960|auto
+          ビエンチャン→ハノイ|17.9757|102.6331|21.0245|105.8412|motorcycle
+          ジャカルタ→バンドン|-6.1754|106.8272|-6.9175|107.6191|auto
+          デンパサール→ウブド|-8.6705|115.2126|-8.5069|115.2625|motorcycle
+          チェンマイ→ヤンゴン（ミャンマー）|18.7883|98.9853|16.7800|96.1561|auto
+          R
+              ;;
+            *) echo "知らないまとまり"; exit 1 ;;
+          esac
+          sed -i 's/^ *//' routes.txt
+          cat routes.txt
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/.ghcup || true
+          sudo docker image prune -af > /dev/null || true
+          df -h /
+
+      - name: Get tools and Valhalla image
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq osmium-tool rsync > /dev/null
+          IMG=ghcr.io/valhalla/valhalla:latest
+          docker pull "$IMG"
+          # サーバーでも同じ版で答えるように、image の固有の名前（digest）を覚えておく
+          DIGEST=$(docker image inspect --format '{{index .RepoDigests 0}}' "$IMG")
+          echo "IMG=$DIGEST" >> "$GITHUB_ENV"
+          echo "使う image: $DIGEST"
+
+      - name: Download and merge OpenStreetMap data
+        run: |
+          set -euo pipefail
+          mkdir -p data/valhalla_tiles src
+          for r in $REGIONS; do
+            f="src/$(basename "$r").osm.pbf"
+            curl -fL --retry 3 -o "$f" "https://download.geofabrik.de/${r}-latest.osm.pbf"
+            echo "$r: $(( $(stat -c %s "$f") / 1048576 )) MB"
+          done
+          # 国境のあたりは両方の国のファイルに同じ道が入っているので、重なりを除いて1つにする
+          osmium merge src/*.osm.pbf -o data/map.osm.pbf --overwrite
+          rm -rf src
+          sudo chmod -R 777 data
+          df -h /
+
+      - name: Build tiles
+        run: |
+          set -euo pipefail
+          T="${{ inputs.threads || '4' }}"
+          docker run --rm --user root -v "$PWD/data:/data" "$IMG" bash -c \
+            "valhalla_build_config --mjolnir-tile-dir /data/valhalla_tiles --mjolnir-tile-extract /data/valhalla_tiles.tar --mjolnir-timezone /data/valhalla_tiles/timezones.sqlite --mjolnir-admin /data/valhalla_tiles/admins.sqlite > /data/valhalla.json"
+          sudo python3 -c "import json; p='data/valhalla.json'; c=json.load(open(p)); c['mjolnir']['concurrency']=int('$T'); json.dump(c, open(p,'w'), indent=1)"
+          sudo chmod -R 777 data
+          start=$(date +%s)
+          docker run --rm --user root -v "$PWD/data:/data" -w /data "$IMG" bash -c '
+            set -e
+            echo "== timezones $(date +%T)"; valhalla_build_timezones > /data/valhalla_tiles/timezones.sqlite || { echo "timezones: 作れない（無しで続ける）"; rm -f /data/valhalla_tiles/timezones.sqlite; }
+            echo "== admins $(date +%T)";    valhalla_build_admins --config /data/valhalla.json /data/map.osm.pbf
+            echo "== tiles $(date +%T)";     valhalla_build_tiles -c /data/valhalla.json /data/map.osm.pbf
+            echo "== extract $(date +%T)";   valhalla_build_extract -c /data/valhalla.json -v
+            echo "== done $(date +%T)"
+          '
+          echo "BUILD_MIN=$(( ($(date +%s) - start) / 60 ))" >> "$GITHUB_ENV"
+          sudo chmod -R 777 data
+          du -sh data/valhalla_tiles.tar
+          df -h /
+
+      - name: Test routes (stop here if any fails)
+        run: |
+          set -uo pipefail
+          docker run -d --name vserve --user root -p 8002:8002 -v "$PWD/data:/data" "$IMG" valhalla_service /data/valhalla.json 1
+          for i in $(seq 1 60); do curl -fs localhost:8002/status > /dev/null && break; sleep 2; done
+          fail=0; first=1
+          while IFS='|' read -r nm la1 lo1 la2 lo2 co; do
+            nm=$(echo "$nm" | xargs); [ -z "$nm" ] && continue
+            body="{\"locations\":[{\"lat\":$la1,\"lon\":$lo1},{\"lat\":$la2,\"lon\":$lo2}],\"costing\":\"$co\",\"directions_options\":{\"units\":\"kilometers\"}}"
+            # 1本目はサーバーでの確認にも使う
+            if [ $first = 1 ]; then echo "$body" > data/test.json; first=0; fi
+            curl -s localhost:8002/route -H 'Content-Type: application/json' -d "$body" > r.json
+            if python3 -c "import json; t=json.load(open('r.json'))['trip']['summary']; print(f'$nm（$co）: {t[\"length\"]:.1f}km {t[\"time\"]/60:.0f}分')"; then :; else
+              echo "$nm（$co）: 失敗 $(head -c 200 r.json)"; fail=1
+            fi
+          done < routes.txt | tee routes.log
+          grep -q '失敗' routes.log && fail=1
+          docker rm -f vserve > /dev/null
+          { echo "### ${{ matrix.group }}（作る時間 ${BUILD_MIN}分）"; echo '```'; cat routes.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          if [ $fail = 1 ]; then echo "失敗したルートがあるので、サーバーには送らない"; exit 1; fi
+
+      - name: Send to server and swap
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          G="${{ matrix.group }}"
+          mkdir -p ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_vps && chmod 600 ~/.ssh/id_vps
+          printf '%s\n' "$VPS_KNOWN_HOSTS" >> ~/.ssh/known_hosts
+          S="ssh -i $HOME/.ssh/id_vps -o BatchMode=yes"
+          D="$VPS_USER@$VPS_HOST:/srv/valhalla/incoming/$G"
+          echo "$IMG" > data/image.txt
+          $S "$VPS_USER@$VPS_HOST" "rm -rf /srv/valhalla/incoming/$G && mkdir -p /srv/valhalla/incoming/$G/valhalla_tiles"
+          start=$(date +%s)
+          rsync -e "$S" --partial data/valhalla_tiles.tar data/valhalla.json data/image.txt data/test.json "$D/"
+          rsync -e "$S" --partial data/valhalla_tiles/*.sqlite "$D/valhalla_tiles/"
+          echo "送る時間: $(( ($(date +%s) - start) / 60 ))分"
+          $S "$VPS_USER@$VPS_HOST" "/srv/valhalla/bin/swap.sh $G"
+          echo "- ${G}：サーバーへ入れ替え完了" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Clean up key
+        if: always()
+        run: rm -f ~/.ssh/id_vps
