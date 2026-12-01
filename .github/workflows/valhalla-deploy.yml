@@ -1,5 +1,7 @@
 # MICHISHIRUBE：Valhalla（道の線の計算）の「道のデータ」を作って、自分のサーバー（XServer VPS クラウド kilroy）へ送る
-# 手で動かす（Actions → valhalla-deploy → Run workflow）。まとまりを選べる：all ／ east-asia ／ southeast-asia
+# 毎月3日 4:23（日本時間）に自動で動く（全部のまとまり）。手でも動かせる（Actions → valhalla-deploy → Run workflow）。まとまりを選べる：all ／ east-asia ／ southeast-asia
+#   ※ GitHub の決まり：リポジトリに60日間 push が無いと、自動の実行が止められる（Actions の画面から再開できる）
+#   ※ 失敗した時は GitHub からメールが来る。試しのルートが1本でも失敗したら、サーバーには送らない（今の道のデータのまま）
 #   east-asia      ：日本・韓国・台湾
 #   southeast-asia ：タイ・ベトナム・ラオス・カンボジア・マレーシア・シンガポール・ブルネイ・フィリピン・インドネシア・東ティモール・ミャンマー
 # 流れ：地図データを取る → 道のデータを作る → 試しのルートを全部引く（1つでも失敗したら送らない）
@@ -9,6 +11,9 @@
 name: valhalla-deploy
 
 on:
+  # 毎月2日 19:23 UTC ＝ 日本時間で毎月3日 4:23（places-update の26日とずらす）
+  schedule:
+    - cron: '23 19 2 * *'
   workflow_dispatch:
     inputs:
       group:
@@ -33,7 +38,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: ${{ fromJSON(inputs.group == 'all' && '["east-asia","southeast-asia"]' || format('["{0}"]', inputs.group)) }}
+        # 自動の時は inputs が空なので all として扱う
+        group: ${{ fromJSON((inputs.group || 'all') == 'all' && '["east-asia","southeast-asia"]' || format('["{0}"]', inputs.group)) }}
     name: build (${{ matrix.group }})
     steps:
       - name: Set group
