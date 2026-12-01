@@ -2,6 +2,9 @@
 # 毎月3日 4:23（日本時間）に自動で動く（全部のまとまり）。手でも動かせる（Actions → valhalla-deploy → Run workflow）。まとまりを選べる：all ／ east-asia ／ southeast-asia
 #   ※ GitHub の決まり：リポジトリに60日間 push が無いと、自動の実行が止められる（Actions の画面から再開できる）
 #   ※ 失敗した時は GitHub からメールが来る。試しのルートが1本でも失敗したら、サーバーには送らない（今の道のデータのまま）
+#   ※ サーバーの容量：送る前に空きを測る。足りなければ「前の版の控え（old）」を消してから測り直す。
+#      それでも足りなければ送らずに止める（サーバーは今の道のデータのまま動き続ける）→ メールが来たら XServer でディスクを増やす
+#   ※ まとまりは1つずつ順番に作って送る（2つ同時にサーバーへ送ると容量が倍いるため）
 #   east-asia      ：日本・韓国・台湾
 #   southeast-asia ：タイ・ベトナム・ラオス・カンボジア・マレーシア・シンガポール・ブルネイ・フィリピン・インドネシア・東ティモール・ミャンマー
 # 流れ：地図データを取る → 道のデータを作る → 試しのルートを全部引く（1つでも失敗したら送らない）
@@ -37,6 +40,7 @@ jobs:
     timeout-minutes: 340
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         # 自動の時は inputs が空なので all として扱う
         group: ${{ fromJSON((inputs.group || 'all') == 'all' && '["east-asia","southeast-asia"]' || format('["{0}"]', inputs.group)) }}
@@ -166,13 +170,36 @@ jobs:
           S="ssh -i $HOME/.ssh/id_vps -o BatchMode=yes"
           D="$VPS_USER@$VPS_HOST:/srv/valhalla/incoming/$G"
           echo "$IMG" > data/image.txt
-          $S "$VPS_USER@$VPS_HOST" "rm -rf /srv/valhalla/incoming/$G && mkdir -p /srv/valhalla/incoming/$G/valhalla_tiles"
+
+          # ── 容量の確認（あふれさせない）──
+          # 要る量 ＝ 送るファイルの合計 × 1.1 ＋ 余裕 3GB（MB で数える）
+          SEND_MB=$(du -cm data/valhalla_tiles.tar data/valhalla_tiles/*.sqlite | tail -1 | cut -f1)
+          NEED_MB=$(( SEND_MB * 11 / 10 + 3072 ))
+          free_mb() { $S "$VPS_USER@$VPS_HOST" "df -Pm /srv/valhalla | awk 'NR==2{print \$4}'"; }
+          # 前に失敗した時の送りかけの残りを消す（1つずつ順番に動くので、ほかのまとまりの作業とはぶつからない）
+          $S "$VPS_USER@$VPS_HOST" "rm -rf /srv/valhalla/incoming/*"
+          FREE=$(free_mb)
+          echo "送る量 ${SEND_MB}MB ／ 要る量 ${NEED_MB}MB ／ 空き ${FREE}MB"
+          if [ "$FREE" -lt "$NEED_MB" ]; then
+            echo "空きが足りないので、前の版の控え（old）を消す"
+            $S "$VPS_USER@$VPS_HOST" "rm -rf /srv/valhalla/old/*"
+            FREE=$(free_mb)
+            echo "控えを消した後の空き ${FREE}MB"
+          fi
+          if [ "$FREE" -lt "$NEED_MB" ]; then
+            echo "::error::サーバーの空きが足りない（要る ${NEED_MB}MB ／ 空き ${FREE}MB）。送らずに止めた。XServer のパネルでディスクを増やしてから、もう一度動かす"
+            echo "- ${G}：**容量不足で送らなかった**（要る ${NEED_MB}MB ／ 空き ${FREE}MB）。XServer でディスクを増やす" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          $S "$VPS_USER@$VPS_HOST" "mkdir -p /srv/valhalla/incoming/$G/valhalla_tiles"
           start=$(date +%s)
           rsync -e "$S" --partial data/valhalla_tiles.tar data/valhalla.json data/image.txt data/test.json "$D/"
           rsync -e "$S" --partial data/valhalla_tiles/*.sqlite "$D/valhalla_tiles/"
           echo "送る時間: $(( ($(date +%s) - start) / 60 ))分"
           $S "$VPS_USER@$VPS_HOST" "/srv/valhalla/bin/swap.sh $G"
-          echo "- ${G}：サーバーへ入れ替え完了" >> "$GITHUB_STEP_SUMMARY"
+          AFTER=$($S "$VPS_USER@$VPS_HOST" "df -Ph /srv/valhalla | awk 'NR==2{print \$3\" 使用 ／ \"\$2\"（空き \"\$4\"）\"}'")
+          echo "- ${G}：サーバーへ入れ替え完了。ディスク ${AFTER}" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Clean up key
         if: always()

@@ -1,0 +1,35 @@
+# MICHISHIRUBE：GitHub の「60日ルール」よけ
+# 公開リポジトリは 60日間 push が無いと、自動で動く workflow（valhalla-deploy・places-update）が止められる。
+# そこで毎月15日 5:11（日本時間）に、.github/keepalive.txt に日付を書いて push する（中身は日付だけ。アプリには関係ない）。
+# 手でも動かせる（Actions → keepalive → Run workflow）
+name: keepalive
+
+on:
+  schedule:
+    - cron: '11 20 14 * *'   # UTC 14日 20:11 ＝ 日本時間 毎月15日 5:11
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Write date and push
+        run: |
+          set -euo pipefail
+          date -u -d '+9 hours' '+%Y-%m-%d %H:%M（日本時間）' > .github/keepalive.txt
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .github/keepalive.txt
+          git commit -m "keepalive: $(date -u -d '+9 hours' +%Y-%m-%d)"
+          # 同じ時にほかの更新が入っていても大丈夫なように、取り込んでから送る（3回まで）
+          for i in 1 2 3; do
+            git pull --rebase --quiet && git push && exit 0
+            sleep 10
+          done
+          exit 1
