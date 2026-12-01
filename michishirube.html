@@ -428,20 +428,25 @@
       });
       this._ml.setStyle(url, { diff: false });
     }
-    _applyLabels(){
-      const ml = this._ml; if(!ml) return;
-      const mode = labelMode();
-      let layers = [];
-      try{ layers = (ml.getStyle().layers || []); }catch(e){ return; }
-      layers.forEach(ly => {
-        if(ly.type !== 'symbol' || /^msl-|^msc-/.test(ly.id)) return;
-        // names：店・施設のマーク（poi）を消し、地名・道路名・駅名は残す
-        const isPoi = /poi|airport|aerodrome/i.test(ly.id) && !/transit|station|rail/i.test(ly.id);
-        const show = mode === 'all' || (mode === 'names' && !isPoi);
-        try{ ml.setLayoutProperty(ly.id, 'visibility', show ? 'visible' : 'none'); }catch(e){}
-      });
-    }
+    _applyLabels(){ applyLabelsTo(this._ml); }
   }
+  // 文字とマークの表示・非表示（今の mapLabelMode に合わせる）。アプリの地図と共有画像の地図の両方で使う
+  function applyLabelsTo(ml){
+    if(!ml) return;
+    const mode = labelMode();
+    let layers = [];
+    try{ layers = (ml.getStyle().layers || []); }catch(e){ return; }
+    layers.forEach(ly => {
+      if(ly.type !== 'symbol' || /^msl-|^msc-/.test(ly.id)) return;
+      // names：店・施設のマーク（poi）を消し、地名・道路名・駅名は残す
+      const isPoi = /poi|airport|aerodrome/i.test(ly.id) && !/transit|station|rail/i.test(ly.id);
+      const show = mode === 'all' || (mode === 'names' && !isPoi);
+      try{ ml.setLayoutProperty(ly.id, 'visibility', show ? 'visible' : 'none'); }catch(e){}
+    });
+  }
+  // v193：共有画像の地図を「今選んでいる地図の見た目」で描くため、外からも使えるようにする
+  GM.styleUrl = styleUrl;
+  GM.applyLabelsTo = applyLabelsTo;
 
   // ----- 地図の上に置くもの（共通） -----
   class Layer extends Evented {
@@ -4299,6 +4304,7 @@ function segDefaultStyleKey(mode){
 const SEG_PROFILE = { car:'routed-car', truck:'routed-car', foot:'routed-foot', bike:'routed-bike' };
 // ===== 道の線のサーバー =====
 // v191：名前を MICHISHIRUBE（ハイフン無し）に変更
+// v193：共有画像の地図を、今選んでいる地図の見た目（標準／モノクロ／ダーク／ナイト＋文字とマーク）で描く
 // v190：まず自前のサーバー（route.thkilroy.com）。区間の点が全部「道のデータがあるまとまり」の中にある時だけ聞く
 //   east-asia：日本・韓国・台湾 ／ southeast-asia：タイ・ベトナム・ラオス・カンボジア・マレーシア・シンガポール・ブルネイ・フィリピン・インドネシア・ミャンマー
 // 自前で引けない時（まとまりの外・サーバーが止まっている・道が遠すぎる）は FOSSGIS の Valhalla（無料・商用不可・1秒1回まで）
@@ -9800,10 +9806,15 @@ function fitText(ctx, text, maxW){
   while(s.length > 1 && ctx.measureText(s + '…').width > maxW) s = s.slice(0, -1);
   return s + '…';
 }
-// ===== 共有画像の背景の地図（OpenFreeMap の明るい地図 Positron を MapLibre で描く） =====
+// ===== 共有画像の背景の地図（OpenFreeMap を MapLibre で描く） =====
+// ・v193：今アプリで選んでいる地図の見た目（標準／モノクロ／ダーク／ナイト）と「文字とマーク」の設定で描く（以前はモノクロ固定）
 // ・共有ボタンを押した時だけ MapLibre（地図を描く部品）を読み込む
 // ・地図が描けない時（通信できない・時間切れなど）は null を返し、地図なしの画像にする
-const SHARE_MAP_STYLE  = 'https://tiles.openfreemap.org/styles/positron';
+const SHARE_MAP_STYLE_FALLBACK = 'https://tiles.openfreemap.org/styles/positron';
+function shareMapStyle(){
+  try{ if(window.__GM && window.__GM.styleUrl) return window.__GM.styleUrl(); }catch(e){}
+  return SHARE_MAP_STYLE_FALLBACK;
+}
 const SHARE_MAP_CREDIT = 'OpenFreeMap © OpenMapTiles Data from OpenStreetMap';
 let maplibreLoading = null;
 function loadMapLibre(){
@@ -9829,11 +9840,13 @@ async function renderShareMap(opts){
     box.style.cssText = `position:fixed;left:-${opts.w + 200}px;top:0;width:${opts.w}px;height:${opts.h}px;pointer-events:none;`;
     document.body.appendChild(box);
     m = new maplibregl.Map({
-      container: box, style: SHARE_MAP_STYLE, interactive: false, attributionControl: false,
+      container: box, style: shareMapStyle(), interactive: false, attributionControl: false,
       pixelRatio: 1, fadeDuration: 0, canvasContextAttributes: { preserveDrawingBuffer: true },
       center: opts.center || [139.7, 35.7], zoom: opts.zoom || 12
     });
     m.on('error', ()=>{});   // タイル1枚の失敗では止めない
+    // 文字とマーク（全部表示／地名・道路名・駅名だけ／全部消す）もアプリの地図と同じにする
+    m.once('style.load', ()=>{ try{ if(window.__GM && window.__GM.applyLabelsTo) window.__GM.applyLabelsTo(m); }catch(e){} });
     if(opts.bounds) m.fitBounds(opts.bounds, { padding: opts.padding, animate: false, maxZoom: 16 });
     else m.jumpTo({ center: opts.center, zoom: opts.zoom, padding: opts.padding });
     const ok = await new Promise(res=>{
